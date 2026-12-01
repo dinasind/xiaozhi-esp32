@@ -61,6 +61,26 @@ export IDF_CCACHE_ENABLE=1
 python3 scripts/build.py espressif/esp32-s31-korvo-1 --name esp32-s31-korvo-1
 ```
 
+### xatom-agent 调试变体
+
+以下三个变体均使用 `http://xatom-agent.qiniu.com/xiaozhi/ota/` 作为默认 OTA
+服务地址，支持服务端下发的 `activation_type=voice` 语音激活流程：
+
+- `esp32-s31-korvo-1`：标准变体，保留摄像头驱动配置。
+- `esp32-s31-korvo-1-latency`：语音时延调试变体；WebSocket 服务端需支持
+  `time_sync` 消息才能进行端云时钟对齐。公共时延打点也随标准变体编译。
+- `esp32-s31-korvo-1-rec`：本地上下行录音变体，启用 `wrec` FAT 分区。
+
+```sh
+python3 scripts/build.py espressif/esp32-s31-korvo-1 --name esp32-s31-korvo-1-latency
+python3 scripts/build.py espressif/esp32-s31-korvo-1 --name esp32-s31-korvo-1-rec
+```
+
+录音变体改用 5MB assets + 3MB 录音分区，不能只通过应用 OTA 切换分区布局；
+烧写前请备份数据并核对分区表。录音与导出说明见
+[本地录音](../../../../docs/local-recording.md)，时延日志分析工具为
+[`scripts/voice_latency.py`](../../../../scripts/voice_latency.py)。
+
 手工配置、烧录与监控：
 
 ```sh

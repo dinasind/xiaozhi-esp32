@@ -13,6 +13,8 @@ struct AudioStreamPacket {
     uint32_t timestamp = 0;
     uint32_t playback_id = 0;
     uint32_t media_position_ms = 0;
+    // 下行帧到达传输层的时刻（esp_timer_get_time() 微秒），0 表示未知。仅用于时延测量。
+    int64_t received_us = 0;
     std::vector<uint8_t> payload;
 };
 
@@ -71,6 +73,10 @@ public:
     virtual void SendStopListening();
     virtual void SendAbortSpeaking(AbortReason reason);
     virtual void SendMcpMessage(const std::string& message);
+    // 时延测量用的应用层时钟探针。仅 WebSocket 链路支持；其余传输返回 false，
+    // 避免 MQTT 发送失败触发错误弹窗。
+    virtual bool SupportsClockSyncProbe() const { return false; }
+    virtual bool SendClockSyncProbe(const std::string& payload) { return false; }
 
 protected:
     std::function<void(const cJSON* root)> on_incoming_json_;

@@ -1096,6 +1096,32 @@ config USE_AUDIO_DEBUGGER
     help
         Enable audio debugger, send audio data through UDP to the host machine
 
+config AUDIO_LOCAL_RECORD
+    bool "Enable Local Voice Recording"
+    default n
+    depends on USE_AUDIO_PROCESSOR
+    help
+        Record the uplink speech of each turn to WAV files on a dedicated FAT
+        partition, for offline latency and quality analysis. Recording starts on
+        VAD speech start and stops on VAD speech end.
+
+config AUDIO_LOCAL_RECORD_PARTITION
+    string "Local Recording Partition Label"
+    depends on AUDIO_LOCAL_RECORD
+    default "wrec"
+    help
+        Partition label of the FAT partition used to store recordings.
+        The partition must exist in the selected partition table.
+
+config AUDIO_LOCAL_RECORD_MAX_SEC
+    int "Max Recording Duration (seconds)"
+    depends on AUDIO_LOCAL_RECORD
+    default 30
+    range 1 120
+    help
+        Upper bound for a single recording. Reaching it truncates and saves the
+        file; the next speech segment starts a new file.
+
 menu "WiFi Configuration Method"
     help
         WiFi Configuration Method Selection

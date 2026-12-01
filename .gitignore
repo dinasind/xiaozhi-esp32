@@ -18,3 +18,7 @@ main/mmap_generate_emoji.h
 *.bin
 mmap_generate_*.h
 .clangd
+
+# 本地录音导出目录 / 分区镜像
+recordings/
+*.wrec.bin

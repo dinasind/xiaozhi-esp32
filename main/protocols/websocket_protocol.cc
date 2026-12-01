@@ -1,10 +1,12 @@
 #include "websocket_protocol.h"
 #include "application.h"
 #include "board.h"
+#include "latency/clock_sync.h"
 #include "settings.h"
 #include "system_info.h"
 
 #include <esp_log.h>
+#include <esp_timer.h>
 #include <arpa/inet.h>
 #include <cJSON.h>
 #include <cstring>
@@ -106,6 +108,8 @@ bool WebsocketProtocol::OpenAudioChannel() {
     websocket_->SetHeader("Client-Id", Board::GetInstance().GetUuid().c_str());
 
     websocket_->OnData([this](const char* data, size_t len, bool binary) {
+        // 下行帧到达时刻：先于状态判定，用于端到端时延测量。
+        const int64_t received_us = esp_timer_get_time();
         if (binary) {
             if (on_incoming_audio_ != nullptr) {
                 if (version_ == 2) {
@@ -119,6 +123,7 @@ bool WebsocketProtocol::OpenAudioChannel() {
                         .sample_rate = server_sample_rate_,
                         .frame_duration = server_frame_duration_,
                         .timestamp = bp2->timestamp,
+                        .received_us = received_us,
                         .payload = std::vector<uint8_t>(payload, payload + bp2->payload_size)}));
                 } else if (version_ == 3) {
                     BinaryProtocol3* bp3 = (BinaryProtocol3*)data;
@@ -129,12 +134,14 @@ bool WebsocketProtocol::OpenAudioChannel() {
                         .sample_rate = server_sample_rate_,
                         .frame_duration = server_frame_duration_,
                         .timestamp = 0,
+                        .received_us = received_us,
                         .payload = std::vector<uint8_t>(payload, payload + bp3->payload_size)}));
                 } else {
                     on_incoming_audio_(std::make_unique<AudioStreamPacket>(AudioStreamPacket{
                         .sample_rate = server_sample_rate_,
                         .frame_duration = server_frame_duration_,
                         .timestamp = 0,
+                        .received_us = received_us,
                         .payload = std::vector<uint8_t>((uint8_t*)data, (uint8_t*)data + len)}));
                 }
             }
@@ -145,6 +152,8 @@ bool WebsocketProtocol::OpenAudioChannel() {
             if (cJSON_IsString(type)) {
                 if (strcmp(type->valuestring, "hello") == 0) {
                     ParseServerHello(root);
+                } else if (strcmp(type->valuestring, "time_sync") == 0) {
+                    HandleTimeSyncReply(root, received_us);
                 } else {
                     if (on_incoming_json_ != nullptr) {
                         on_incoming_json_(root);
@@ -257,4 +266,20 @@ void WebsocketProtocol::ParseServerHello(const cJSON* root) {
     }
 
     xEventGroupSetBits(event_group_handle_, WEBSOCKET_PROTOCOL_SERVER_HELLO_EVENT);
+}
+
+bool WebsocketProtocol::SendClockSyncProbe(const std::string& payload) { return SendText(payload); }
+
+void WebsocketProtocol::HandleTimeSyncReply(const cJSON* root, int64_t received_us) {
+    auto id = cJSON_GetObjectItem(root, "id");
+    auto mono_us = cJSON_GetObjectItem(root, "mono_us");
+    auto server_ms = cJSON_GetObjectItem(root, "server_ms");
+    if (!cJSON_IsNumber(id) || !cJSON_IsNumber(server_ms)) {
+        return;
+    }
+    const int64_t echo_us =
+        cJSON_IsNumber(mono_us) ? static_cast<int64_t>(mono_us->valuedouble) : 0;
+    latency::ClockSync::GetInstance().OnReply(static_cast<uint32_t>(id->valuedouble), echo_us,
+                                              static_cast<int64_t>(server_ms->valuedouble),
+                                              received_us);
 }

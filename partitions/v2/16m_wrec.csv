@@ -1,0 +1,15 @@
+# ESP-IDF Partition Table
+# 16MB layout with a dedicated FAT partition for local speech recordings.
+# wrec is 3MB: after FAT + wear-levelling overhead that is roughly 2.9MB usable,
+# which holds about three 30s uplink WAVs plus several 3s downlink WAVs. Old
+# recordings are pruned in timestamp order (oldest first) when space runs low.
+# Changing this table requires a full flash erase; OTA updates do not rewrite the
+# partition table on deployed devices.
+# Name,   Type, SubType, Offset,  Size, Flags
+nvs,      data, nvs,     0x9000,    0x4000,
+otadata,  data, ota,     0xd000,    0x2000,
+phy_init, data, phy,     0xf000,    0x1000,
+ota_0,    app,  ota_0,   0x20000,   0x3f0000,
+ota_1,    app,  ota_1,   ,          0x3f0000,
+assets,   data, spiffs,  0x800000,  5M,
+wrec,     data, fat,     0xD00000,  3M,

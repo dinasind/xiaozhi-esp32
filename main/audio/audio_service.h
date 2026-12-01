@@ -25,6 +25,10 @@
 #include "ogg_demuxer.h"
 #include "protocol.h"
 
+#if CONFIG_AUDIO_LOCAL_RECORD
+#include "audio_recorder.h"
+#endif
+
 /*
  * There are two types of audio data flow:
  * 1. (MIC) -> [Audio Engine] -> {Encode Queue} -> [Opus Encoder] -> {Send Queue} -> (Server)
@@ -87,6 +91,9 @@ struct AudioServiceCallbacks {
     // Fired when the decode/playback queues and their in-flight work are drained.
     std::function<void(void)> on_playback_drained;
     std::function<void(uint32_t playback_id, uint32_t media_position_ms)> on_playback_progress;
+    // 首帧下行音频真正写入 I2S 前触发，用于端到端时延测量。
+    // received_us：该帧到达传输层的时刻；output_us：即将写 I2S 的时刻（≈扬声器出声）。
+    std::function<void(int64_t received_us, int64_t output_us)> on_first_audio_output;
 };
 
 enum AudioTaskType {
@@ -101,6 +108,8 @@ struct AudioTask {
     uint32_t timestamp = 0;
     uint32_t playback_id = 0;
     uint32_t media_position_ms = 0;
+    // 时延测量：该帧下行音频到达传输层的时刻（微秒），0 表示未知。
+    int64_t received_us = 0;
 };
 
 struct DebugStatistics {
@@ -141,6 +150,12 @@ public:
     void EnableDeviceAec(bool enable);
 
     void SetCallbacks(AudioServiceCallbacks& callbacks);
+
+#if CONFIG_AUDIO_LOCAL_RECORD
+    // 本地录音：对话期间每次 VAD 起音开始一段上行录音，落音结束。
+    // 由 Application 注入，未注入时不做任何额外处理。
+    void SetAudioRecorder(AudioRecorder* recorder) { audio_recorder_ = recorder; }
+#endif
 
     bool PushPacketToDecodeQueue(std::unique_ptr<AudioStreamPacket> packet, bool wait = false);
     std::unique_ptr<AudioStreamPacket> PopPacketFromSendQueue();
@@ -195,11 +210,16 @@ private:
     bool output_in_flight_ = false;
     bool playback_drained_notified_ = true;
     uint32_t playback_generation_ = 0;
+    // 时延测量：本轮是否已上报过首帧出声。
+    bool first_audio_output_reported_ = false;
     // For server AEC
     FixedQueue<uint32_t, MAX_TIMESTAMPS_IN_QUEUE> timestamp_queue_;
 
     bool audio_engine_initialized_ = false;
     bool voice_detected_ = false;
+#if CONFIG_AUDIO_LOCAL_RECORD
+    AudioRecorder* audio_recorder_ = nullptr;
+#endif
 #if CONFIG_USE_DEVICE_AEC
     bool device_aec_enabled_ = true;
 #else
@@ -221,6 +241,21 @@ private:
     void CheckAndUpdateAudioPowerState();
     bool IsPlaybackDrainedLocked() const;
     bool MarkPlaybackDrainedLocked();
+#if CONFIG_AUDIO_LOCAL_RECORD
+    // 下行录音上限：3 秒 16kHz 单声道。
+    static constexpr size_t kDownlinkRecordSamples = 3 * 16000;
+
+    void StartOrStopLocalRecording(bool speaking);
+    void StartDownlinkRecording(int64_t received_us);
+    void StopDownlinkRecording();
+    void FeedDownlinkRecording(const std::vector<int16_t>& pcm);
+    // 文件名使用服务端同步时间；mono_us 是用于换算的设备单调时刻。
+    std::string BuildRecordFileName(RecordDirection direction, int64_t mono_us);
+
+    size_t downlink_limit_samples_ = 0;
+    size_t downlink_samples_ = 0;
+    bool stop_downlink_pending_ = false;
+#endif
 };
 
 #endif

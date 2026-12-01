@@ -5,6 +5,7 @@
 
 #include <esp_log.h>
 #include <esp_random.h>
+#include <esp_timer.h>
 #include <arpa/inet.h>
 #include <netdb.h>
 #include <algorithm>
@@ -339,6 +340,8 @@ bool MqttProtocol::OpenAudioChannel() {
         probe = probe_channel_;
     }
     udp->OnMessage([this, generation, probe](const std::string& data) {
+        // 时延测量：UDP 数据帧到达时刻（在解密和序列号校验之前）。
+        const int64_t received_us = esp_timer_get_time();
         // Record/claim PONG reception before any channel-lock wait. ReceivePong
         // checks the captured channel identity under that lock, including after
         // close/reopen, so the audio generation gate must not precede it.
@@ -401,6 +404,7 @@ bool MqttProtocol::OpenAudioChannel() {
         packet->sample_rate = server_sample_rate_;
         packet->frame_duration = server_frame_duration_;
         packet->timestamp = timestamp;
+        packet->received_us = received_us;
         packet->payload.resize(decrypted_size);
         if (!CryptAesCtr(encrypted, decrypted_size, nonce,
                          reinterpret_cast<uint8_t*>(packet->payload.data()))) {

@@ -1,6 +1,7 @@
 # Define source files
 set(SOURCES "audio/audio_codec.cc"
             "audio/audio_debugger.cc"
+            "audio/audio_recorder.cc"
             "audio/audio_service.cc"
             "audio/demuxer/ogg_demuxer.cc"
             "notify/notify_player.cc"
@@ -33,6 +34,8 @@ set(SOURCES "audio/audio_codec.cc"
             "protocols/text_glyph_payload.cc"
             "protocols/mqtt_protocol.cc"
             "protocols/websocket_protocol.cc"
+            "latency/clock_sync.cc"
+            "latency/turn_timing.cc"
             "mcp_server.cc"
             "mcp_tools.cc"
             "system_info.cc"
@@ -45,7 +48,7 @@ set(SOURCES "audio/audio_codec.cc"
             "main.cc"
             )
 
-set(INCLUDE_DIRS "." "display" "display/lvgl_display" "display/lvgl_display/jpg" "audio" "audio/demuxer" "protocols")
+set(INCLUDE_DIRS "." "display" "display/lvgl_display" "display/lvgl_display/jpg" "audio" "audio/demuxer" "protocols" "latency")
 
 # Add board common files
 list(APPEND SOURCES

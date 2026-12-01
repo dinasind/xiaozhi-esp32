@@ -1,6 +1,11 @@
 #include "audio_service.h"
 #include <esp_log.h>
 #include <cstring>
+#if CONFIG_AUDIO_LOCAL_RECORD
+#include <esp_timer.h>
+#include <ctime>
+#include "latency/clock_sync.h"
+#endif
 
 #define RATE_CVT_CFG(_src_rate, _dest_rate, _channel)                                        \
     (esp_ae_rate_cvt_cfg_t) {                                                                \
@@ -85,10 +90,20 @@ void AudioService::Initialize(AudioCodec* codec) {
     audio_engine_ = std::make_unique<LiteAudioEngine>();
 #endif
     audio_engine_->OnOutput([this](std::vector<int16_t>&& data) {
+#if CONFIG_AUDIO_LOCAL_RECORD
+        // 本地录音直接取上行 PCM（与发给服务端的音频同源）。
+        // 单帧 60ms ≈ 1.9KB，FAT 写入量很小，不改变音频路径行为。
+        if (audio_recorder_ != nullptr) {
+            audio_recorder_->Feed(RecordDirection::kUplink, data);
+        }
+#endif
         PushTaskToEncodeQueue(kAudioTaskTypeEncodeToSendQueue, std::move(data));
     });
     audio_engine_->OnVadStateChange([this](bool speaking) {
         voice_detected_ = speaking;
+#if CONFIG_AUDIO_LOCAL_RECORD
+        StartOrStopLocalRecording(speaking);
+#endif
         if (callbacks_.on_vad_change) {
             callbacks_.on_vad_change(speaking);
         }
@@ -348,6 +363,25 @@ void AudioService::AudioOutputTask() {
             callbacks_.on_playback_progress(task.playback_id, task.media_position_ms);
         }
 
+        // 时延测量：首帧真正写入 I2S 之前打点（此刻≈扬声器出声起点）。
+        // 只在首个带 received_us 的帧上报一次，避免每帧刷屏。
+        if (task.received_us > 0 && callbacks_.on_first_audio_output &&
+            !first_audio_output_reported_) {
+            first_audio_output_reported_ = true;
+#if CONFIG_AUDIO_LOCAL_RECORD
+            // 下行录音起点：首帧即将出声时开始，最多录 3 秒。
+            StartDownlinkRecording(task.received_us);
+#endif
+            callbacks_.on_first_audio_output(task.received_us, esp_timer_get_time());
+        }
+
+#if CONFIG_AUDIO_LOCAL_RECORD
+        // 录制真正写进 I2S 的 PCM（已解码、已重采样，单声道）。
+        if (task.received_us > 0) {
+            FeedDownlinkRecording(task.pcm);
+        }
+#endif
+
         codec_->OutputData(task.pcm);
 
         /* Update the last output time */
@@ -405,6 +439,7 @@ void AudioService::OpusCodecTask() {
             task.timestamp = packet->timestamp;
             task.playback_id = packet->playback_id;
             task.media_position_ms = packet->media_position_ms;
+            task.received_us = packet->received_us;
 
             SetDecodeSampleRate(packet->sample_rate, packet->frame_duration);
             bool decoded = false;
@@ -732,8 +767,120 @@ void AudioService::EnableVoiceProcessing(bool enable) {
             audio_engine_->EnableVoiceProcessing(false);
         }
         xEventGroupClearBits(event_group_, AS_EVENT_AUDIO_PROCESSOR_RUNNING);
+#if CONFIG_AUDIO_LOCAL_RECORD
+        // 语音处理关闭时不会有落音边沿，主动收尾避免留下不完整的 WAV。
+        if (audio_recorder_ != nullptr) {
+            audio_recorder_->Stop(RecordDirection::kUplink);
+        }
+#endif
     }
 }
+
+#if CONFIG_AUDIO_LOCAL_RECORD
+void AudioService::StartOrStopLocalRecording(bool speaking) {
+    if (audio_recorder_ == nullptr) {
+        return;
+    }
+    if (speaking) {
+        const int64_t now_us = esp_timer_get_time();
+        audio_recorder_->Start(RecordDirection::kUplink,
+                               BuildRecordFileName(RecordDirection::kUplink, now_us));
+    } else {
+        audio_recorder_->Stop(RecordDirection::kUplink);
+    }
+}
+
+// 下行录音：从首帧回复音频（FIRST_AUDIO_RX 之后真正出声那一帧）开始，最多录 3 秒。
+// 暂停/换向后由 StopDownlinkRecording() 收尾。
+void AudioService::StartDownlinkRecording(int64_t received_us) {
+    if (audio_recorder_ == nullptr) {
+        return;
+    }
+    if (audio_recorder_->IsRecording(RecordDirection::kDownlink)) {
+        return;
+    }
+    downlink_limit_samples_ = kDownlinkRecordSamples;
+    downlink_samples_ = 0;
+    audio_recorder_->Start(RecordDirection::kDownlink,
+                           BuildRecordFileName(RecordDirection::kDownlink, received_us));
+    ESP_LOGI(TAG, "Downlink recording started, limit %u s",
+             static_cast<unsigned>(kDownlinkRecordSamples / 16000));
+}
+
+void AudioService::StopDownlinkRecording() {
+    if (audio_recorder_ == nullptr) {
+        return;
+    }
+    if (!audio_recorder_->IsRecording(RecordDirection::kDownlink)) {
+        return;
+    }
+    downlink_limit_samples_ = 0;
+    downlink_samples_ = 0;
+    audio_recorder_->Stop(RecordDirection::kDownlink);
+}
+
+// 下行 PCM 写入：只累计到 3 秒上限，超出后自动停录，不重复开文件。
+void AudioService::FeedDownlinkRecording(const std::vector<int16_t>& pcm) {
+    if (audio_recorder_ == nullptr || downlink_limit_samples_ == 0) {
+        return;
+    }
+    if (downlink_samples_ >= downlink_limit_samples_) {
+        return;
+    }
+    size_t samples = pcm.size();
+    const size_t remaining = downlink_limit_samples_ - downlink_samples_;
+    bool truncated = false;
+    std::vector<int16_t> chunk;
+    if (samples > remaining) {
+        samples = remaining;
+        truncated = true;
+    }
+    chunk.assign(pcm.begin(), pcm.begin() + samples);
+    downlink_samples_ += samples;
+    audio_recorder_->Feed(RecordDirection::kDownlink, chunk);
+    if (truncated || downlink_samples_ >= downlink_limit_samples_) {
+        // 头 3 秒已录完，后续播放不再录。
+        ESP_LOGI(TAG, "Downlink recording reached %u s, stopping",
+                 static_cast<unsigned>(kDownlinkRecordSamples / 16000));
+        StopDownlinkRecording();
+    }
+}
+
+// 录音文件名统一使用与服务端同步后的时间（ClockSync 锚点换算的 epoch 毫秒）。
+// 未完成时钟同步时退回系统时间；系统时间也不可用时用单调时钟毫秒数，保证仍可排序。
+std::string AudioService::BuildRecordFileName(RecordDirection direction, int64_t mono_us) {
+    const char* prefix = direction == RecordDirection::kUplink ? "up_" : "down_";
+    if (mono_us <= 0) {
+        mono_us = esp_timer_get_time();
+    }
+
+    const int64_t server_ms = latency::ClockSync::GetInstance().ToServerMs(mono_us);
+    time_t seconds = 0;
+    int millis = 0;
+    if (server_ms > 0) {
+        seconds = static_cast<time_t>(server_ms / 1000);
+        millis = static_cast<int>(server_ms % 1000);
+    } else {
+        seconds = time(nullptr);
+        if (seconds <= 1577836800L) {  // 系统时间未同步
+            char name[48];
+            snprintf(name, sizeof(name), "%st%010lld.wav", prefix,
+                     static_cast<long long>(mono_us / 1000));
+            return name;
+        }
+        millis = 0;
+    }
+
+    // 用 UTC 避免依赖设备时区配置；带毫秒，避免同一秒内撞名覆盖。
+    struct tm tm_info = {};
+    gmtime_r(&seconds, &tm_info);
+    char name[64];
+    snprintf(name, sizeof(name), "%s%04d%02d%02d-%02d%02d%02d-%03d.wav", prefix,
+             tm_info.tm_year + 1900, tm_info.tm_mon + 1, tm_info.tm_mday, tm_info.tm_hour,
+             tm_info.tm_min, tm_info.tm_sec, millis);
+    return name;
+}
+#endif
 
 void AudioService::EnableAudioTesting(bool enable) {
     ESP_LOGI(TAG, "%s audio testing", enable ? "Enabling" : "Disabling");
@@ -813,9 +960,24 @@ void AudioService::ResetDecoder() {
         audio_decode_queue_.clear();
         audio_playback_queue_.clear();
         audio_testing_queue_.clear();
+        // 每次开始新一轮播放都要重新上报首帧出声。
+        first_audio_output_reported_ = false;
+#if CONFIG_AUDIO_LOCAL_RECORD
+        // 新一轮播放（或被打断）：上一段下行录音到此为止。
+        downlink_limit_samples_ = 0;
+        downlink_samples_ = 0;
+        stop_downlink_pending_ =
+            audio_recorder_ != nullptr && audio_recorder_->IsRecording(RecordDirection::kDownlink);
+#endif
         notify_drained = MarkPlaybackDrainedLocked();
         audio_queue_cv_.notify_all();
     }
+#if CONFIG_AUDIO_LOCAL_RECORD
+    if (stop_downlink_pending_) {
+        stop_downlink_pending_ = false;
+        audio_recorder_->Stop(RecordDirection::kDownlink);
+    }
+#endif
     if (notify_drained && callbacks_.on_playback_drained) {
         callbacks_.on_playback_drained();
     }

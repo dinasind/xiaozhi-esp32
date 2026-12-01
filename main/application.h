@@ -1,41 +1,45 @@
 #ifndef _APPLICATION_H_
 #define _APPLICATION_H_
 
+#include <esp_timer.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/event_groups.h>
 #include <freertos/task.h>
-#include <esp_timer.h>
 
-#include <string>
-#include <mutex>
-#include <deque>
-#include <memory>
-#include <functional>
+#include <atomic>
 #include <cstdint>
+#include <deque>
+#include <functional>
+#include <memory>
+#include <mutex>
+#include <string>
 #include <vector>
 
-#include "protocol.h"
-#include "ota.h"
 #include "audio_service.h"
+#if CONFIG_AUDIO_LOCAL_RECORD
+#include "audio_recorder.h"
+#endif
 #include "device_state.h"
 #include "device_state_machine.h"
 #include "notify/notify_player.h"
+#include "ota.h"
+#include "protocol.h"
 
 // Main event bits
-#define MAIN_EVENT_SCHEDULE             (1 << 0)
-#define MAIN_EVENT_SEND_AUDIO           (1 << 1)
-#define MAIN_EVENT_WAKE_WORD_DETECTED   (1 << 2)
-#define MAIN_EVENT_VAD_CHANGE           (1 << 3)
-#define MAIN_EVENT_ERROR                (1 << 4)
-#define MAIN_EVENT_ACTIVATION_DONE      (1 << 5)
-#define MAIN_EVENT_CLOCK_TICK           (1 << 6)
-#define MAIN_EVENT_NETWORK_CONNECTED    (1 << 7)
+#define MAIN_EVENT_SCHEDULE (1 << 0)
+#define MAIN_EVENT_SEND_AUDIO (1 << 1)
+#define MAIN_EVENT_WAKE_WORD_DETECTED (1 << 2)
+#define MAIN_EVENT_VAD_CHANGE (1 << 3)
+#define MAIN_EVENT_ERROR (1 << 4)
+#define MAIN_EVENT_ACTIVATION_DONE (1 << 5)
+#define MAIN_EVENT_CLOCK_TICK (1 << 6)
+#define MAIN_EVENT_NETWORK_CONNECTED (1 << 7)
 #define MAIN_EVENT_NETWORK_DISCONNECTED (1 << 8)
-#define MAIN_EVENT_TOGGLE_CHAT          (1 << 9)
-#define MAIN_EVENT_START_LISTENING      (1 << 10)
-#define MAIN_EVENT_STOP_LISTENING       (1 << 11)
-#define MAIN_EVENT_STATE_CHANGED        (1 << 12)
-#define MAIN_EVENT_PLAYBACK_DRAINED     (1 << 13)
+#define MAIN_EVENT_TOGGLE_CHAT (1 << 9)
+#define MAIN_EVENT_START_LISTENING (1 << 10)
+#define MAIN_EVENT_STOP_LISTENING (1 << 11)
+#define MAIN_EVENT_STATE_CHANGED (1 << 12)
+#define MAIN_EVENT_PLAYBACK_DRAINED (1 << 13)
 #define MAIN_EVENT_STARTUP_HINT_TIMEOUT (1 << 14)
 #define MAIN_EVENT_PROTOCOL_PENDING (1 << 15)
 
@@ -43,6 +47,16 @@ enum AecMode {
     kAecOff,
     kAecOnDeviceSide,
     kAecOnServerSide,
+};
+
+// 语音激活（activation_type=voice）会话状态。
+// 只用于路由“当前是否处于语音激活流程”；手机号/验证码/昵称等步骤
+// 全部由服务端 ASR + TTS 驱动，设备不感知。
+enum VoiceActivationState {
+    kVoiceActivationNone,      // 普通设备
+    kVoiceActivationPending,   // 已识别 activation_type=voice，等待建连
+    kVoiceActivationActive,    // WebSocket 已连上，激活对话进行中
+    kVoiceActivationDegraded,  // 建连失败，降级为仅展示激活码
 };
 
 class Application {
@@ -71,7 +85,7 @@ public:
 
     DeviceState GetDeviceState() const { return state_machine_.GetState(); }
     bool IsVoiceDetected() const { return audio_service_.IsVoiceDetected(); }
-    
+
     /**
      * Request state transition
      * Returns true if transition was successful
@@ -87,7 +101,8 @@ public:
     /**
      * Alert with status, message, emotion and optional sound
      */
-    void Alert(const char* status, const char* message, const char* emotion = "", const std::string_view& sound = "");
+    void Alert(const char* status, const char* message, const char* emotion = "",
+               const std::string_view& sound = "");
     void DismissAlert();
 
     void AbortSpeaking(AbortReason reason);
@@ -120,13 +135,22 @@ public:
     AecMode GetAecMode() const { return aec_mode_; }
     void PlaySound(const std::string_view& sound);
     AudioService& GetAudioService() { return audio_service_; }
-    
+
     /**
      * Reset protocol resources (thread-safe)
      * Can be called from any task to release resources allocated after network connected
      * This includes closing audio channel, resetting protocol and ota objects
      */
     void ResetProtocol();
+
+    // 语音激活：是否正在进行（供按键 / LED 判断是否应忽略输入）。
+    bool IsVoiceActivationActive() const {
+        return voice_activation_state_ == kVoiceActivationActive ||
+               voice_activation_state_ == kVoiceActivationPending;
+    }
+    // 未绑定且服务端要求语音激活时，激活码仍需可查（人工兜底）。
+    const std::string& GetActivationCode() const { return activation_code_; }
+    const std::string& GetActivationMessage() const { return activation_message_; }
 
 private:
     Application();
@@ -144,6 +168,9 @@ private:
     std::string last_error_message_;
     std::string startup_wake_word_hint_message_;
     AudioService audio_service_;
+#if CONFIG_AUDIO_LOCAL_RECORD
+    AudioRecorder audio_recorder_;
+#endif
     NotifyPlayer notify_player_;
     uint32_t notification_playback_id_ = 0;
     std::unique_ptr<Ota> ota_;
@@ -155,11 +182,21 @@ private:
     bool pending_startup_wake_word_hint_ = false;
     bool aborted_ = false;
     bool assets_version_checked_ = false;
-    bool play_popup_on_listening_ = false;  // Flag to play popup sound after state changes to listening
-    bool pending_listening_start_ = false;  // Waiting for playback to drain before starting listening (auto mode)
+    bool play_popup_on_listening_ =
+        false;  // Flag to play popup sound after state changes to listening
+    bool pending_listening_start_ =
+        false;  // Waiting for playback to drain before starting listening (auto mode)
     int clock_ticks_ = 0;
     TaskHandle_t activation_task_handle_ = nullptr;
 
+    // 语音激活（activation_type=voice）状态。
+    VoiceActivationState voice_activation_state_ = kVoiceActivationNone;
+    std::string activation_code_;
+    std::string activation_message_;
+    // 服务端已下发 tts start（可能早于设备 listen start）。
+    std::atomic<bool> voice_activation_tts_started_{false};
+    // 激活会话是否已经发过 listen start，避免每轮 TTS 都走“补发”分支。
+    bool voice_activation_listen_started_ = false;
 
     // Event handlers
     void HandleStateChangedEvent();
@@ -189,13 +226,16 @@ private:
     void CheckNewVersion();
     void InitializeProtocol();
     void ShowActivationCode(const std::string& code, const std::string& message);
+    // 语音激活：只更新界面，不播放任何音频（避免打断服务端 TTS 节奏）。
+    void ShowVoiceActivationCode();
+    // 语音激活：建连并按服务端节奏进入 listening。
+    void StartVoiceActivationSession();
     void SetListeningMode(ListeningMode mode);
     ListeningMode GetDefaultListeningMode() const;
-    
+
     // State change handler called by state machine
     void OnStateChanged(DeviceState old_state, DeviceState new_state);
 };
-
 
 class TaskPriorityReset {
 public:
@@ -203,12 +243,10 @@ public:
         original_priority_ = uxTaskPriorityGet(NULL);
         vTaskPrioritySet(NULL, priority);
     }
-    ~TaskPriorityReset() {
-        vTaskPrioritySet(NULL, original_priority_);
-    }
+    ~TaskPriorityReset() { vTaskPrioritySet(NULL, original_priority_); }
 
 private:
     BaseType_t original_priority_;
 };
 
-#endif // _APPLICATION_H_
+#endif  // _APPLICATION_H_

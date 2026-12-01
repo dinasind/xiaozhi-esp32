@@ -5,6 +5,8 @@
 #include "board.h"
 #include "cjson_utils.h"
 #include "display.h"
+#include "latency/clock_sync.h"
+#include "latency/turn_timing.h"
 #include "mcp_server.h"
 #include "mqtt_protocol.h"
 #include "settings.h"
@@ -14,6 +16,7 @@
 
 #include <driver/gpio.h>
 #include <esp_log.h>
+#include <esp_timer.h>
 #include <arpa/inet.h>
 #include <cJSON.h>
 #include <algorithm>
@@ -88,6 +91,17 @@ void Application::Initialize() {
         xEventGroupSetBits(event_group_, MAIN_EVENT_WAKE_WORD_DETECTED);
     };
     callbacks.on_vad_change = [this](bool speaking) {
+        // 时延测量：VAD 回调运行在音频引擎任务，不能阻塞，只记录边沿时刻。
+        // 非 listening 状态（speaking 尾部、idle）到达的边沿一律丢弃，
+        // 否则上一轮的陈旧 VAD 会顶替本轮真实开口。
+        if (GetDeviceState() == kDeviceStateListening) {
+            const int64_t now_us = esp_timer_get_time();
+            if (speaking) {
+                latency::TurnTiming::GetInstance().OnSpeechStart(now_us);
+            } else {
+                latency::TurnTiming::GetInstance().OnSpeechEnd(now_us);
+            }
+        }
         xEventGroupSetBits(event_group_, MAIN_EVENT_VAD_CHANGE);
     };
     callbacks.on_playback_drained = [this]() {
@@ -96,7 +110,15 @@ void Application::Initialize() {
     callbacks.on_playback_progress = [this](uint32_t playback_id, uint32_t media_position_ms) {
         notify_player_.OnPlaybackProgress(playback_id, media_position_ms);
     };
+    callbacks.on_first_audio_output = [](int64_t received_us, int64_t output_us) {
+        // 时延测量：首帧写入 I2S 的时刻（≈扬声器出声）。
+        latency::TurnTiming::GetInstance().OnFirstAudioOutput(received_us, output_us);
+    };
     audio_service_.SetCallbacks(callbacks);
+#if CONFIG_AUDIO_LOCAL_RECORD
+    // 本地录音：由 VAD 起止驱动，每段说话一个 WAV。
+    audio_service_.SetAudioRecorder(&audio_recorder_);
+#endif
 
     // Load local fonts, images and speech models before starting the network. A pending
     // update must finish first: these resources can reference the partition being rewritten.
@@ -372,7 +394,9 @@ void Application::HandleActivationDoneEvent() {
     const bool has_error = !last_error_message_.empty();
     if (!startup_completed_) {
         startup_completed_ = true;
-        pending_startup_wake_word_hint_ = !has_error;
+        // 语音激活会立即建链并播服务端首句，此时不应再提示唤醒词。
+        pending_startup_wake_word_hint_ =
+            !has_error && voice_activation_state_ == kVoiceActivationNone;
     }
     if (!has_error) {
         auto display = Board::GetInstance().GetDisplay();
@@ -385,6 +409,19 @@ void Application::HandleActivationDoneEvent() {
     ota_.reset();
     auto& board = Board::GetInstance();
     board.SetPowerSaveLevel(PowerSaveLevel::LOW_POWER);
+
+    if (voice_activation_state_ == kVoiceActivationPending) {
+        // 语音激活：激活码只占位显示，真正的流程由服务端 TTS 驱动。
+        // 不播开机/成功音，避免与服务端首句重叠。
+        ShowVoiceActivationCode();
+        Schedule([this]() { StartVoiceActivationSession(); });
+        return;
+    }
+    if (voice_activation_state_ == kVoiceActivationDegraded) {
+        // 拿不到 WS 配置或协议未起来：保留激活码作为人工兜底。
+        ShowVoiceActivationCode();
+        return;
+    }
 
     if (!has_error) {
         Schedule([this]() {
@@ -538,6 +575,26 @@ void Application::CheckNewVersion() {
 
         // No new version, mark the current version as valid
         ota_->MarkCurrentVersionValid();
+
+        // 语音激活分支：只记录状态并展示激活码，不播提示音、不轮询 /activate。
+        // token 与 websocket.url 已由 CheckVersion() 写入 Settings("websocket")，
+        // 真正的建连与 listen start 在 StartVoiceActivationSession() 中执行；
+        // 首句提示音由服务端 TTS 下发。
+        if (ota_->IsVoiceActivation()) {
+            activation_code_ = ota_->GetActivationCode();
+            activation_message_ = ota_->GetActivationMessage();
+            voice_activation_listen_started_ = false;
+            voice_activation_tts_started_.store(false, std::memory_order_release);
+            voice_activation_state_ =
+                ota_->HasWebsocketConfig() ? kVoiceActivationPending : kVoiceActivationDegraded;
+            ESP_LOGI(TAG, "Activation type voice: ws=%d state=%d",
+                     ota_->HasWebsocketConfig() ? 1 : 0, static_cast<int>(voice_activation_state_));
+            if (voice_activation_state_ == kVoiceActivationDegraded) {
+                ESP_LOGW(TAG, "No websocket config in OTA response, voice activation degraded");
+            }
+            return;
+        }
+
         if (!ota_->HasActivationCode() && !ota_->HasActivationChallenge()) {
             // Exit the loop if done checking new version
             break;
@@ -574,7 +631,12 @@ void Application::InitializeProtocol() {
 
     display->SetStatus(Lang::Strings::LOADING_PROTOCOL);
 
-    if (ota_->HasMqttConfig()) {
+    // 语音激活强制走 WebSocket：MQTT + UDP 无法承载服务端 TTS 驱动的激活会话，
+    // 且 time_sync 时钟探针只在 WS 文本帧上可用。
+    if (voice_activation_state_ == kVoiceActivationPending ||
+        voice_activation_state_ == kVoiceActivationActive) {
+        protocol_ = std::make_unique<WebsocketProtocol>();
+    } else if (ota_->HasMqttConfig()) {
         protocol_ = std::make_unique<MqttProtocol>();
     } else if (ota_->HasWebsocketConfig()) {
         protocol_ = std::make_unique<WebsocketProtocol>();
@@ -591,6 +653,10 @@ void Application::InitializeProtocol() {
     });
 
     protocol_->OnIncomingAudio([this](std::unique_ptr<AudioStreamPacket> packet) {
+        // 时延测量：首帧到达时刻在传输层已记录，这里只做上报，不受状态判定影响。
+        if (packet != nullptr && packet->received_us > 0) {
+            latency::TurnTiming::GetInstance().OnFirstAudioReceived(packet->received_us);
+        }
         if (GetDeviceState() == kDeviceStateSpeaking) {
             audio_service_.PushPacketToDecodeQueue(std::move(packet));
         }
@@ -604,13 +670,38 @@ void Application::InitializeProtocol() {
                      "resampling may cause distortion",
                      protocol_->server_sample_rate(), codec->output_sample_rate());
         }
+
+        // 时延测量：通道打开后做一轮端云时钟对齐（与 docs/telemetry.md 5.2 一致）。
+        // 首帧探针会阻塞一个往返，后续探针由单次定时器推进。
+        if (protocol_->SupportsClockSyncProbe()) {
+            latency::ClockSync::GetInstance().SetSender([this](const std::string& payload) {
+                if (protocol_ == nullptr || !protocol_->SupportsClockSyncProbe()) {
+                    return false;
+                }
+                return protocol_->SendClockSyncProbe(payload);
+            });
+            latency::ClockSync::GetInstance().Start();
+        }
     });
 
     protocol_->OnAudioChannelClosed([this, &board]() {
+        latency::ClockSync::GetInstance().Stop();
+        // 时延测量：会话结束补打本轮记录（例如整轮没有下行音频）。
+        latency::TurnTiming::GetInstance().Finish();
+
         board.SetPowerSaveLevel(PowerSaveLevel::LOW_POWER);
         Schedule([this]() {
+            // 网络回调只投递事件，激活状态与界面更新在主任务执行。
+            if (IsVoiceActivationActive()) {
+                ESP_LOGW(TAG, "voice activation: channel closed, degraded");
+                voice_activation_state_ = kVoiceActivationDegraded;
+                voice_activation_tts_started_.store(false, std::memory_order_release);
+                ShowVoiceActivationCode();
+            }
             auto display = Board::GetInstance().GetDisplay();
-            display->SetChatMessage("system", "");
+            if (voice_activation_state_ != kVoiceActivationDegraded) {
+                display->SetChatMessage("system", "");
+            }
             SetDeviceState(kDeviceStateIdle);
         });
     });
@@ -661,12 +752,34 @@ void Application::InitializeProtocol() {
                 return;
             }
             if (strcmp(state->valuestring, "start") == 0) {
+                // 语音激活：服务端可能在设备 listen start 之前就下发首句 TTS，
+                // 先置标志，供 StartVoiceActivationSession 决定是否还要发 listen start。
+                if (voice_activation_state_ == kVoiceActivationPending) {
+                    voice_activation_tts_started_.store(true, std::memory_order_release);
+                }
                 Schedule([this]() {
                     aborted_ = false;
+                    // 激活中服务端 TTS 可能早于建连完成（状态还在 connecting），
+                    // 只有已进入 listening/idle 才允许切 speaking，避免非法状态跳转。
+                    if (IsVoiceActivationActive() && GetDeviceState() == kDeviceStateConnecting) {
+                        ESP_LOGI(TAG,
+                                 "voice activation: tts start while connecting, defer speaking");
+                        return;
+                    }
                     SetDeviceState(kDeviceStateSpeaking);
                 });
             } else if (strcmp(state->valuestring, "stop") == 0) {
                 Schedule([this]() {
+                    // 语音激活：首句 TTS 播完即补一次 listen start，进入拾音。
+                    if (!voice_activation_listen_started_ && IsVoiceActivationActive() &&
+                        (GetDeviceState() == kDeviceStateSpeaking ||
+                         GetDeviceState() == kDeviceStateConnecting ||
+                         GetDeviceState() == kDeviceStateIdle)) {
+                        ESP_LOGI(TAG, "voice activation: tts done, start listening");
+                        voice_activation_listen_started_ = true;
+                        SetListeningMode(kListeningModeAutoStop);
+                        return;
+                    }
                     if (GetDeviceState() == kDeviceStateSpeaking) {
                         if (listening_mode_ == kListeningModeManualStop) {
                             SetDeviceState(kDeviceStateIdle);
@@ -787,6 +900,69 @@ void Application::ShowActivationCode(const std::string& code, const std::string&
     }
 }
 
+// 语音激活的激活码展示：只更新界面，不播放任何音频。
+// 与 ShowActivationCode 的区别在于不能打断“建连 → 服务端播首句 → listen start”的节奏。
+void Application::ShowVoiceActivationCode() {
+    auto display = Board::GetInstance().GetDisplay();
+    display->SetStatus(Lang::Strings::ACTIVATION);
+    if (activation_code_.empty()) {
+        return;
+    }
+    std::string message = std::string(Lang::Strings::ACTIVATION) + ": " + activation_code_;
+    if (!activation_message_.empty()) {
+        message += "\n";
+        message += activation_message_;
+    }
+    display->SetChatMessage("system", message.c_str());
+    ESP_LOGI(TAG, "Voice activation code shown");
+}
+
+// 语音激活主流程：
+//   建 WS → 按服务端节奏决定是否立即 listen start → 由服务端 ASR/TTS 驱动绑定
+// 本地不播提示音，首句（“请说出您的手机号码”）由服务端 TTS 下发。
+void Application::StartVoiceActivationSession() {
+    if (voice_activation_state_ != kVoiceActivationPending) {
+        return;
+    }
+    if (protocol_ == nullptr) {
+        ESP_LOGE(TAG, "voice activation: protocol not initialized");
+        voice_activation_state_ = kVoiceActivationDegraded;
+        ShowVoiceActivationCode();
+        return;
+    }
+
+    auto& board = Board::GetInstance();
+    SetDeviceState(kDeviceStateConnecting);
+
+    if (!protocol_->OpenAudioChannel()) {
+        ESP_LOGE(TAG, "voice activation: failed to open websocket channel");
+        // 不做退避重连：直接降级为人工激活码模式，保证用户仍可去控制台绑定。
+        voice_activation_state_ = kVoiceActivationDegraded;
+        SetDeviceState(kDeviceStateIdle);
+        ShowVoiceActivationCode();
+        return;
+    }
+
+    voice_activation_state_ = kVoiceActivationActive;
+    board.SetPowerSaveLevel(PowerSaveLevel::PERFORMANCE);
+    ESP_LOGI(TAG, "voice activation: channel opened");
+
+    // 服务端可能在建连过程中就下发了首句 TTS；此时不要主动 listen start，
+    // 等 tts stop 再进入 listening（见 OnIncomingJson 的 tts stop 分支）。
+    if (voice_activation_tts_started_.load(std::memory_order_acquire) ||
+        GetDeviceState() == kDeviceStateSpeaking) {
+        voice_activation_tts_started_.store(false, std::memory_order_release);
+        ESP_LOGI(TAG, "voice activation: waiting server tts before listen start");
+        return;
+    }
+
+    // 服务端尚未下发 TTS：立即开始拾音，服务端收到 start 后播首句并进入 ASR。
+    voice_activation_listen_started_ = true;
+    // 激活固定半双工，避免 TTS 回灌 ASR。
+    SetListeningMode(kListeningModeAutoStop);
+    ESP_LOGI(TAG, "voice activation: listening");
+}
+
 void Application::Alert(const char* status, const char* message, const char* emotion,
                         const std::string_view& sound) {
     ESP_LOGW(TAG, "Alert [%s] %s: %s", emotion, status, message);
@@ -817,6 +993,12 @@ void Application::StopListening() { xEventGroupSetBits(event_group_, MAIN_EVENT_
 
 void Application::HandleToggleChatEvent() {
     auto state = GetDeviceState();
+
+    // 语音激活会话期间按键不应中断建连/对话，避免误触把流程踢回 idle。
+    if (IsVoiceActivationActive()) {
+        ESP_LOGI(TAG, "ToggleChatState ignored during voice activation");
+        return;
+    }
 
     if (state == kDeviceStateNotifying) {
         StopNotification();
@@ -881,6 +1063,12 @@ void Application::ContinueOpenAudioChannel(ListeningMode mode) {
 
 void Application::HandleStartListeningEvent() {
     auto state = GetDeviceState();
+
+    // 语音激活会话期间不响应手动 PTT，保持服务端驱动的半双工节奏。
+    if (IsVoiceActivationActive()) {
+        ESP_LOGI(TAG, "StartListening ignored during voice activation");
+        return;
+    }
 
     if (state == kDeviceStateNotifying) {
         StopNotification();
@@ -1065,6 +1253,9 @@ void Application::HandleStateChangedEvent() {
         case kDeviceStateListening:
             display->SetStatus(Lang::Strings::LISTENING);
             display->SetEmotion("neutral");
+
+            // 时延测量：每进入一次 listening 开启新的一轮，结束上一轮残留记录。
+            latency::TurnTiming::GetInstance().BeginListening();
 
             // Make sure the audio processor is running
             if (play_popup_on_listening_ || !audio_service_.IsAudioProcessorRunning()) {

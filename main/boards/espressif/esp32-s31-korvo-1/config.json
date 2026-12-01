@@ -15,7 +15,30 @@
                 "CONFIG_CAMERA_SC101IOT=y",
                 "CONFIG_CAMERA_SC101IOT_DVP_YUV422_640X480_15FPS=y",
                 "CONFIG_CAMERA_SC101IOT_DVP_YUV422_1280X720_15FPS=n",
-                "CONFIG_CAMERA_SC101IOT_DVP_DEFAULT_FMT_YUV422_640X480_15FPS=y"
+                "CONFIG_CAMERA_SC101IOT_DVP_DEFAULT_FMT_YUV422_640X480_15FPS=y",
+                "CONFIG_OTA_URL=\"http://xatom-agent.qiniu.com/xiaozhi/ota/\""
+            ]
+        },
+        {
+            "//name": "Voice latency debug variant: WS via xatom-agent OTA URL",
+            "name": "esp32-s31-korvo-1-latency",
+            "idf_version": ">=6.1",
+            "sdkconfig_append": [
+                "CONFIG_OTA_URL=\"http://xatom-agent.qiniu.com/xiaozhi/ota/\""
+            ]
+        },
+        {
+            "//name": "Local recording variant: partitions/v2/16m_wrec.csv + wrec FAT partition",
+            "name": "esp32-s31-korvo-1-rec",
+            "idf_version": ">=6.1",
+            "sdkconfig_append": [
+                "CONFIG_OTA_URL=\"http://xatom-agent.qiniu.com/xiaozhi/ota/\"",
+                "CONFIG_PARTITION_TABLE_CUSTOM=y",
+                "CONFIG_PARTITION_TABLE_CUSTOM_FILENAME=\"partitions/v2/16m_wrec.csv\"",
+                "CONFIG_PARTITION_TABLE_FILENAME=\"partitions/v2/16m_wrec.csv\"",
+                "CONFIG_AUDIO_LOCAL_RECORD=y",
+                "CONFIG_AUDIO_LOCAL_RECORD_PARTITION=\"wrec\"",
+                "CONFIG_AUDIO_LOCAL_RECORD_MAX_SEC=30"
             ]
         }
     ]

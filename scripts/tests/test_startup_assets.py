@@ -44,6 +44,15 @@ class StartupAssetsTests(unittest.TestCase):
             void vTaskDelay(int) {}
             void xEventGroupSetBits(int, int) {}
             void esp_timer_start_periodic(int, int) {}
+            int64_t esp_timer_get_time() { return 0; }
+            namespace latency {
+                struct TurnTiming {
+                    static TurnTiming& GetInstance() { static TurnTiming timing; return timing; }
+                    void OnSpeechStart(int64_t) {}
+                    void OnSpeechEnd(int64_t) {}
+                    void OnFirstAudioOutput(int64_t, int64_t) {}
+                };
+            }
             enum {
                 MAIN_EVENT_SEND_AUDIO, MAIN_EVENT_WAKE_WORD_DETECTED,
                 MAIN_EVENT_VAD_CHANGE, MAIN_EVENT_PLAYBACK_DRAINED,
@@ -51,7 +60,7 @@ class StartupAssetsTests(unittest.TestCase):
                 MAIN_EVENT_NETWORK_CONNECTED,
             };
             enum DeviceState { kDeviceStateStarting, kDeviceStateUpgrading,
-                               kDeviceStateActivating };
+                               kDeviceStateActivating, kDeviceStateListening };
             enum class PowerSaveLevel { PERFORMANCE, LOW_POWER };
             enum class NetworkEvent {
                 Scanning, Connecting, Connected, Disconnected,
@@ -123,6 +132,7 @@ class StartupAssetsTests(unittest.TestCase):
                 std::function<void(const std::string&)> on_wake_word_detected;
                 std::function<void(bool)> on_vad_change;
                 std::function<void(unsigned, unsigned)> on_playback_progress;
+                std::function<void(int64_t, int64_t)> on_first_audio_output;
             };
             class AudioService {
             public:
@@ -173,7 +183,9 @@ class StartupAssetsTests(unittest.TestCase):
                 bool assets_version_checked_ = false;
                 void Initialize();
                 void CheckAssetsVersion();
-                void SetDeviceState(DeviceState) {}
+                DeviceState state_ = kDeviceStateStarting;
+                void SetDeviceState(DeviceState state) { state_ = state; }
+                DeviceState GetDeviceState() const { return state_; }
                 template <class... T> void Alert(T&&...) {}
                 template <class T> void Schedule(T callback) { callback(); }
             };

@@ -32,8 +32,12 @@ public:
     bool HasWebsocketConfig() { return has_websocket_config_; }
     bool HasActivationCode() { return has_activation_code_; }
     bool HasServerTime() { return has_server_time_; }
+    // 服务端下发的激活方式，例如 "voice" 表示用语音说出手机号完成绑定。
+    const std::string& GetActivationType() const { return activation_type_; }
+    bool IsVoiceActivation() const { return activation_type_ == "voice"; }
     bool StartUpgrade(std::function<void(int progress, size_t speed)> callback);
-    static bool Upgrade(const std::string& firmware_url, std::function<void(int progress, size_t speed)> callback);
+    static bool Upgrade(const std::string& firmware_url,
+                        std::function<void(int progress, size_t speed)> callback);
     void MarkCurrentVersionValid();
 
     const std::string& GetFirmwareVersion() const { return firmware_version_; }
@@ -46,6 +50,7 @@ public:
 private:
     std::string activation_message_;
     std::string activation_code_;
+    std::string activation_type_;
     bool has_new_version_ = false;
     bool has_mqtt_config_ = false;
     bool has_websocket_config_ = false;
@@ -67,4 +72,4 @@ private:
     std::unique_ptr<Http> SetupHttp();
 };
 
-#endif // _OTA_H
+#endif  // _OTA_H
